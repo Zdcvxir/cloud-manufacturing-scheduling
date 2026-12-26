@@ -1,103 +1,92 @@
 # Cloud Manufacturing Scheduling with Maintenance
 
-This repository contains the code used for a time-slot-based cloud manufacturing
-scheduling problem with serial batching, position-dependent deterioration,
-corrective maintenance, and preventive maintenance. It includes:
+This repository provides the scheduling algorithms and mathematical models for
+a time-slot-based cloud manufacturing scheduling problem with serial batching,
+position-dependent deterioration, corrective maintenance (CM), and preventive
+maintenance (PM).
 
-- `vns.py`: the Variable Neighborhood Search (VNS) used as the main metaheuristic.
-- `lim_vns.py`: the less-is-more VNS (LIM-VNS) used for comparative evaluation.
-- `gurobi_model.py`: the exact mixed-integer programming model implemented with
-  Gurobi.
-- `config.py`: the benchmark instance and model parameters.
-- `LICENSE`: MIT License terms for reuse and redistribution.
-
-Job and time-slot identifiers in printed schedules are one-based to match the
-paper notation.
+- `config.py`: benchmark instance 200-50-22 and model parameters.
+- `vns.py`: Variable Neighborhood Search (VNS) and maintenance optimization.
+- `lim_vns.py`: less-is-more VNS (LIM-VNS).
+- `gurobi_model.py`: the original MILP and its compact reformulation (C-MILP).
 
 ## Requirements
 
-The VNS scripts use only the Python standard library. The exact MIP model
-requires Gurobi and a valid Gurobi license:
+Both heuristics use only the Python standard library. The exact models require
+Gurobi and a valid license.
 
 ```bash
 pip install -r requirements.txt
 ```
 
-If you only want to run the VNS heuristics, `gurobipy` is not required.
-
 ## Quick Start
 
-Run VNS with the default experimental settings:
+Run VNS with the default settings:
 
 ```bash
 python vns.py
 ```
 
-Run one short reproducibility test:
+Run one short test of each heuristic:
 
 ```bash
-python vns.py --runs 1 --time-limit 5 --seed 42
+python vns.py --runs 1 --time-limit 5 --seed 1
+python lim_vns.py --runs 1 --time-limit 5 --seed 1
 ```
 
-Run LIM-VNS:
-
-```bash
-python lim_vns.py --runs 1 --time-limit 5 --seed 42
-```
-
-Build and solve the exact Gurobi model:
-
-```bash
-python gurobi_model.py --time-limit 3600
-```
-
-Build the Gurobi model without solving:
+Build the C-MILP without solving, or solve it with a time limit:
 
 ```bash
 python gurobi_model.py --build-only
+python gurobi_model.py --model C-MILP --time-limit 3600
 ```
+
+For a small instance configured in `config.py`, use the original MILP:
+
+```bash
+python gurobi_model.py --model MILP --time-limit 1800
+```
+
+The original MILP can exhaust memory during construction. For 100 or more
+jobs, it requires the explicit `--allow-large-milp` flag, even with
+`--build-only`. Use C-MILP for the included instance.
 
 ## Command Line Options
 
 Both VNS scripts support:
 
-- `--runs`: number of independent runs.
-- `--time-limit`: time limit per run in seconds.
-- `--seed`: base random seed.
-- `--output`: path for the convergence-curve file.
-- `--no-output`: disable convergence-curve output.
-- `--quiet`: suppress per-improvement logs in a single run.
+- `--runs`: number of independent runs (default 10).
+- `--time-limit`: seconds per run, including initialization.
+- `--seed`: first random seed (default 1). Each run increments it by one.
 
-By default, VNS uses 20 seconds per run for instances with at least 100 jobs and
-10 seconds otherwise, matching the original experimental scripts.
+The default time limits for the heuristics and Gurobi are 10 and 1800 seconds
+for fewer than 100 jobs, and 20 and 3600 seconds otherwise. Gurobi uses
+C-MILP by default. Use `--print-solution` to inspect nonzero model variables.
+The public solver starts without an initial solution. The paper used the
+best heuristic solution for each instance, so time-limited results may differ.
 
 ## Configuration
 
-The benchmark data are stored in `config.py`. The lowercase variable names match
-the mathematical notation in the paper, while uppercase aliases make the code
-easier to read:
+The lowercase names in `config.py` follow the paper, with descriptive uppercase
+aliases. To use a different instance, edit the parameters and arrays together.
 
-- `N`: number of jobs.
-- `T`: number of time slots.
-- `B`: maximum number of batches.
-- `a`: position-dependent processing exponent.
-- `seta`: setup time.
-- `c`: batch capacity.
-- `w`, `k`, `lam`: corrective-maintenance cost parameters.
-- `u`: preventive-maintenance setup cost.
-- `tao_l`: slot-specific processing cost coefficient.
-- `p_j`: job processing times.
-- `L_l`: slot length limits.
-- `CP_l`: fixed costs for selected slots.
+- `N`, `T`, `B`: numbers of jobs, time slots and batch positions per slot (`B = N`).
+- `a`, `seta`, `c`: deterioration exponent, setup time and batch capacity.
+- `w`, `u`: CM cost per failure and PM cost per intervention.
+- `k`, `lam`: failure parameters. The expected failure count in a selected
+  slot is `k * lam` times its ending machine age.
+- `d_c`: mean repair time per failure.
+- `p_j`: normal job processing times.
+- `tao_l`, `L_l`, `CP_l`: unit processing costs, durations and fixed costs of slots.
 
-`config.validate_instance()` checks the basic dimensions before each algorithm
-starts.
+Processing, setup and expected CM time must fit within each selected slot.
+Only processing and setup increase machine age. PM between slots resets age
+and preserves the global job position.
 
 ## Outputs
 
-The VNS scripts print the best objective value and slot occupancy. Unless
-`--no-output` is set, they also write a tab-separated convergence curve next to
-the script or to the path given by `--output`.
+Both heuristics print solution costs to the console and show the job schedule
+and PM decisions for a single run.
 
 ## License
 

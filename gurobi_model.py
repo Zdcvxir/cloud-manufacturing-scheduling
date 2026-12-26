@@ -1,13 +1,9 @@
-"""Exact mixed-integer programming model built with Gurobi.
-
-The model follows the formula numbering used in the paper. It is intentionally
-kept separate from the VNS heuristics because the default benchmark instance is
-large and the exact model can be expensive to build and solve.
-"""
+"""MILP and C-MILP for serial-batch scheduling with maintenance."""
 
 from __future__ import annotations
 
 import argparse
+import math
 from typing import Any
 
 import config
@@ -15,299 +11,222 @@ import config
 try:
     import gurobipy as gp
     from gurobipy import GRB
-except ImportError:  # pragma: no cover - depends on a licensed external solver.
+except ImportError:
     gp = None
     GRB = None
 
 
 def require_gurobi() -> None:
-    """Raise a helpful error if gurobipy is unavailable."""
-    if gp is None or GRB is None:
-        raise RuntimeError(
-            "gurobipy is required to build the exact model. Install Gurobi and "
-            "activate a valid license before running gurobi_model.py."
+    if gp is None:
+        raise RuntimeError("Install gurobipy and activate a Gurobi license.")
+
+
+def _add_original_constraints(model, normal, factors, selected, loads, big_m):
+    # (6)-(12), (19)
+    positions = range(config.N)
+    slots = range(config.T)
+    batches = range(config.B)
+    U = model.addVars(batches, slots, positions, vtype=GRB.BINARY, name="U")
+    V = model.addVars(batches, slots, positions, name="V")
+    Y = model.addVars(batches, slots, vtype=GRB.BINARY, name="Y")
+    batch_time = model.addVars(batches, slots, name="P_bl")
+
+    for position in positions:
+        model.addConstr(U.sum("*", "*", position) == 1)
+        rank = gp.quicksum(
+            (slot * config.B + batch + 1) * U[batch, slot, position]
+            for slot in slots for batch in batches
         )
+        if position:
+            model.addConstr(previous_rank <= rank)
+        previous_rank = rank
+
+    actual = [factors[position] * normal[position] for position in positions]
+    for slot in slots:
+        model.addConstr(Y.sum("*", slot) <= config.B * selected[slot])
+        model.addConstr(loads[slot] == batch_time.sum("*", slot))
+        for batch in batches:
+            model.addConstr(U.sum(batch, slot, "*") <= config.c * Y[batch, slot])
+            model.addConstr(
+                batch_time[batch, slot] == config.seta * Y[batch, slot] + V.sum(batch, slot, "*")
+            )
+            for position in positions:
+                assigned = U[batch, slot, position]
+                duration = V[batch, slot, position]
+                model.addConstr(duration <= big_m * assigned)
+                model.addConstr(duration <= actual[position])
+                model.addConstr(duration >= actual[position] - big_m * (1 - assigned))
 
 
-def build_model(time_limit: float = 3600.0) -> Any:
-    """Build and return the Gurobi MIP model."""
+def _add_compact_constraints(model, normal, factors, loads):
+    # (23)-(25). Order jobs within each slot.
+    positions = range(config.N)
+    slots = range(config.T)
+    shortest, longest = min(config.p_j), max(config.p_j)
+    U = model.addVars(slots, positions, vtype=GRB.BINARY, name="U")
+    V = model.addVars(slots, positions, name="V")
+    batches = model.addVars(slots, vtype=GRB.INTEGER, ub=config.B, name="b")
+
+    for position in positions:
+        model.addConstr(U.sum("*", position) == 1)
+        slot_number = gp.quicksum((slot + 1) * U[slot, position] for slot in slots)
+        if position:
+            model.addConstr(previous_slot <= slot_number)
+            model.addConstr(
+                normal[position] - normal[position - 1]
+                <= (longest - shortest) * (slot_number - previous_slot)
+            )
+        previous_slot = slot_number
+
+    # (26)-(30). Batch counts and processing times.
+    for slot in slots:
+        count = U.sum(slot, "*")
+        model.addConstr(config.c * (batches[slot] - 1) + 1 <= count)
+        model.addConstr(count <= config.c * batches[slot])
+        model.addConstr(loads[slot] == config.seta * batches[slot] + V.sum(slot, "*"))
+    for position in positions:
+        factor = factors[position]
+        model.addConstr(V.sum("*", position) == factor * normal[position])
+        for slot in slots:
+            model.addConstr(V[slot, position] >= shortest * factor * U[slot, position])
+            model.addConstr(V[slot, position] <= longest * factor * U[slot, position])
+
+
+def _add_maintenance_constraints(model, selected, pm, loads, cm, start_age, end_age, big_m):
+    # (13)-(18), (20). CM uses slot capacity. PM resets age between slots.
+    model.addConstr(start_age[0] == 0)
+    for slot in range(config.T):
+        model.addConstr(
+            loads[slot] + (config.d_c / config.w) * cm[slot] <= config.L_l[slot] * selected[slot]
+        )
+        model.addConstr(end_age[slot] == start_age[slot] + loads[slot])
+        if slot:
+            model.addConstr(start_age[slot] >= end_age[slot - 1] - big_m * pm[slot - 1])
+            model.addConstr(start_age[slot] <= end_age[slot - 1])
+            model.addConstr(start_age[slot] <= big_m * (1 - pm[slot - 1]))
+        expected_cost = config.w * (config.k * config.lam) * end_age[slot]
+        model.addConstr(cm[slot] >= expected_cost - big_m * (1 - selected[slot]))
+        model.addConstr(cm[slot] <= expected_cost)
+        model.addConstr(cm[slot] <= big_m * selected[slot])
+        if slot in pm:
+            model.addConstr(pm[slot] <= selected[slot])
+
+
+def build_model(
+    time_limit: float | None = None,
+    compact: bool = True,
+    *,
+    allow_large_milp: bool = False,
+) -> Any:
     require_gurobi()
     config.validate_instance()
-
-    n_jobs = config.N
-    n_slots = config.T
-    max_batches = config.B
-    learning_exponent = config.a
-    setup_time = config.seta
-    failure_cost_weight = config.w
-    pm_setup_cost = config.u
-    failure_scale = config.k
-    failure_rate = config.lam
-    batch_capacity = config.c
-    slot_processing_costs = config.tao_l
-    processing_times = config.p_j
-    slot_lengths = config.L_l
-    slot_fixed_costs = config.CP_l
-
-    model = gp.Model("batch_scheduling_mip")
-    if time_limit is not None:
-        model.setParam("TimeLimit", time_limit)
-
-    # Binary variables
-    Y = model.addVars(max_batches, n_slots, vtype=GRB.BINARY, name="Y")
-    Z = model.addVars(n_slots, vtype=GRB.BINARY, name="Z")
-    x = model.addVars(n_jobs, n_jobs, vtype=GRB.BINARY, name="x")
-    U = model.addVars(max_batches, n_slots, n_jobs, vtype=GRB.BINARY, name="U")
-    Q = model.addVars(n_slots - 1, vtype=GRB.BINARY, name="Q")
-
-    # Continuous variables
-    P_bl = model.addVars(max_batches, n_slots, lb=0.0, vtype=GRB.CONTINUOUS, name="P_bl")
-    P_l = model.addVars(n_slots, lb=0.0, vtype=GRB.CONTINUOUS, name="P_l")
-    E_l = model.addVars(n_slots, lb=0.0, vtype=GRB.CONTINUOUS, name="E_l")
-    G_l = model.addVars(n_slots, lb=0.0, vtype=GRB.CONTINUOUS, name="G_l")
-    V_blr = model.addVars(max_batches, n_slots, n_jobs, lb=0.0, vtype=GRB.CONTINUOUS, name="V_blr")
-    t_ls = model.addVars(n_slots, lb=0.0, vtype=GRB.CONTINUOUS, name="t_ls")
-    t_le = model.addVars(n_slots, lb=0.0, vtype=GRB.CONTINUOUS, name="t_le")
-
-    # Construct a unified but data-dependent Big-M
-    prefix_slot_lengths = [0.0]
-    for slot_length in slot_lengths:
-        prefix_slot_lengths.append(prefix_slot_lengths[-1] + float(slot_length))
-
-    # Upper bound of V_blr
-    max_position_processing = [
-        max(
-            processing_times[job] * ((position + 1) ** learning_exponent)
-            for job in range(n_jobs)
+    if not compact and config.N >= 100 and not allow_large_milp:
+        raise ValueError(
+            "The original MILP may exhaust memory for 100 or more jobs. "
+            "Use C-MILP or explicitly set --allow-large-milp."
         )
-        for position in range(n_jobs)
-    ]
+    if time_limit is None:
+        time_limit = 3600.0 if config.N >= 100 else 1800.0
+    if not math.isfinite(time_limit) or time_limit < 0:
+        raise ValueError("Time limit must be finite and nonnegative.")
 
-    # Upper bound of machine age
-    max_machine_age = [prefix_slot_lengths[slot] for slot in range(n_slots)]
+    # The paper used heuristic warm starts. This release uses cold starts.
+    model = gp.Model("C-MILP" if compact else "MILP")
+    model.Params.TimeLimit = time_limit
+    model.Params.Threads = 1
+    model.Params.Seed = 43
+    model.Params.MIPGap = 1e-8
+    model.Params.FeasibilityTol = 1e-8
+    model.Params.IntFeasTol = 1e-8
 
-    # Upper bound of E_l
-    # Current model: E_l[l] = k * lam * w * t_le[l]
-    max_expected_cm_cost = [
-        failure_scale * failure_rate * failure_cost_weight * prefix_slot_lengths[slot + 1]
-        for slot in range(n_slots)
-    ]
+    positions = jobs = range(config.N)
+    slots = range(config.T)
+    factors = [(position + 1) ** config.a for position in positions]
     big_m = max(
-        max(max_position_processing),
-        max(max_machine_age),
-        max(max_expected_cm_cost),
+        max(config.p_j) * factors[-1],
+        sum(config.L_l[:-1]),
+        config.w * (config.k * config.lam) * sum(config.L_l),
     )
 
-    for slot in range(n_slots):
-        P_l[slot].UB = slot_lengths[slot]
-        t_ls[slot].UB = prefix_slot_lengths[slot]
-        t_le[slot].UB = prefix_slot_lengths[slot + 1]
-        E_l[slot].UB = max_expected_cm_cost[slot]
-        G_l[slot].UB = max_expected_cm_cost[slot]
+    x = model.addVars(jobs, positions, vtype=GRB.BINARY, name="x")
+    selected = model.addVars(slots, vtype=GRB.BINARY, name="Z")
+    pm = model.addVars(config.T - 1, vtype=GRB.BINARY, name="Q")
+    loads = model.addVars(slots, name="P")
+    cm = model.addVars(slots, name="G")
+    start_age = model.addVars(slots, name="t_s")
+    end_age = model.addVars(slots, name="t_e")
 
-    for batch in range(max_batches):
-        for slot in range(n_slots):
-            P_bl[batch, slot].UB = slot_lengths[slot]
-            for position in range(n_jobs):
-                V_blr[batch, slot, position].UB = max_position_processing[position]
+    # (4)-(5). One job per global position.
+    for position in positions:
+        model.addConstr(x.sum("*", position) == 1)
+    for job in jobs:
+        model.addConstr(x.sum(job, "*") == 1)
+    normal = [
+        gp.quicksum(config.p_j[job] * x[job, position] for job in jobs)
+        for position in positions
+    ]
 
-    # 1. Formula (3): objective function
+    if compact:
+        _add_compact_constraints(model, normal, factors, loads)
+    else:
+        _add_original_constraints(model, normal, factors, selected, loads, big_m)
+    _add_maintenance_constraints(model, selected, pm, loads, cm, start_age, end_age, big_m)
+
     model.setObjective(
         gp.quicksum(
-            slot_processing_costs[slot] * P_l[slot]
-            + slot_fixed_costs[slot] * Z[slot]
-            + G_l[slot]
-            for slot in range(n_slots)
-        )
-        + gp.quicksum(pm_setup_cost * Q[slot] for slot in range(n_slots - 1)),
+            config.tao_l[slot] * loads[slot] + config.CP_l[slot] * selected[slot] + cm[slot]
+            for slot in slots
+        ) + config.u * pm.sum(),
         GRB.MINIMIZE,
     )
-
-    # 2. Formula (4): each position is occupied by exactly one job
-    for position in range(n_jobs):
-        model.addConstr(gp.quicksum(x[job, position] for job in range(n_jobs)) == 1)
-
-    # 3. Formula (5): each job is assigned to exactly one position
-    for job in range(n_jobs):
-        model.addConstr(gp.quicksum(x[job, position] for position in range(n_jobs)) == 1)
-
-    # 4. Formula (6): each position is assigned to exactly one batch and one time slot
-    for position in range(n_jobs):
-        model.addConstr(
-            gp.quicksum(
-                U[batch, slot, position]
-                for batch in range(max_batches)
-                for slot in range(n_slots)
-            )
-            == 1
-        )
-
-    # 5. Formula (7): enforce batch capacity and activate Y when the batch is used
-    for batch in range(max_batches):
-        for slot in range(n_slots):
-            model.addConstr(
-                gp.quicksum(U[batch, slot, position] for position in range(n_jobs))
-                <= batch_capacity * Y[batch, slot]
-            )
-
-    # 6. Formula (8): keep the batch-time-slot ordinal index nondecreasing with r
-    for position in range(n_jobs - 1):
-        model.addConstr(
-            gp.quicksum(
-                (slot * max_batches + batch + 1) * U[batch, slot, position]
-                for batch in range(max_batches)
-                for slot in range(n_slots)
-            )
-            <= gp.quicksum(
-                (slot * max_batches + batch + 1) * U[batch, slot, position + 1]
-                for batch in range(max_batches)
-                for slot in range(n_slots)
-            )
-        )
-
-    # Position-dependent processing coefficient p_j f(r), where f(r)=(r+1)^a in the code.
-    processing_coefficients = [
-        [
-            processing_times[job] * ((position + 1) ** learning_exponent)
-            for position in range(n_jobs)
-        ]
-        for job in range(n_jobs)
-    ]
-    position_processing = [
-        gp.quicksum(
-            processing_coefficients[job][position] * x[job, position]
-            for job in range(n_jobs)
-        )
-        for position in range(n_jobs)
-    ]
-
-    # 7. Formula (9): first upper bound for V_blr
-    for batch in range(max_batches):
-        for slot in range(n_slots):
-            for position in range(n_jobs):
-                model.addConstr(
-                    V_blr[batch, slot, position]
-                    <= max_position_processing[position] * U[batch, slot, position]
-                )
-    # 8. Formula (10): second upper bound for V_blr
-    for batch in range(max_batches):
-        for slot in range(n_slots):
-            for position in range(n_jobs):
-                model.addConstr(V_blr[batch, slot, position] <= position_processing[position])
-
-    # 9. Formula (11): lower bound for V_blr
-    for batch in range(max_batches):
-        for slot in range(n_slots):
-            for position in range(n_jobs):
-                model.addConstr(
-                    V_blr[batch, slot, position]
-                    >= position_processing[position] - big_m * (1 - U[batch, slot, position])
-                )
-
-    # 10. Formula (12): actual processing time of each batch
-    for batch in range(max_batches):
-        for slot in range(n_slots):
-            model.addConstr(
-                P_bl[batch, slot]
-                >= setup_time * Y[batch, slot]
-                + gp.quicksum(V_blr[batch, slot, position] for position in range(n_jobs))
-            )
-
-    # 11. Formula (13): actual processing time of each time slot
-    for slot in range(n_slots):
-        model.addConstr(P_l[slot] >= gp.quicksum(P_bl[batch, slot] for batch in range(max_batches)))
-
-    # 12. Formula (14): length limit of each time slot
-    for slot in range(n_slots):
-        model.addConstr(P_l[slot] <= slot_lengths[slot])
-
-    # 13. Formula (15): ending machine age and initial starting age
-    model.addConstr(t_ls[0] == 0)
-    for slot in range(n_slots):
-        model.addConstr(t_le[slot] == t_ls[slot] + P_l[slot])
-
-    # 14. Formula (16): machine age cannot exceed the previous ending age before reset
-    for slot in range(1, n_slots):
-        model.addConstr(t_ls[slot] <= t_le[slot - 1])
-
-    # 15. Formula (17): reset starting age to zero if PM is performed
-    for slot in range(1, n_slots):
-        model.addConstr(t_ls[slot] <= big_m * (1 - Q[slot - 1]))
-
-    # 16. Formula (18): inherit previous ending age if PM is not performed
-    for slot in range(1, n_slots):
-        model.addConstr(t_ls[slot] >= t_le[slot - 1] - big_m * Q[slot - 1])
-
-    # 17. Formula (19): expected CM cost evaluated at the ending machine age
-    for slot in range(n_slots):
-        model.addConstr(E_l[slot] == failure_scale * failure_rate * failure_cost_weight * t_le[slot])
-
-    # 18. Formula (20): first upper bound for G_l = E_l Z_l
-    for slot in range(n_slots):
-        model.addConstr(G_l[slot] <= E_l[slot])
-
-    # 19. Formula (21): second upper bound for G_l = E_l Z_l
-    for slot in range(n_slots):
-        model.addConstr(G_l[slot] <= big_m * Z[slot])
-
-    # 20. Formula (22): lower bound for G_l = E_l Z_l
-    for slot in range(n_slots):
-        model.addConstr(G_l[slot] >= E_l[slot] - big_m * (1 - Z[slot]))
-
-    # 21. Formula (23): activate time slot l when at least one batch is used
-    for slot in range(n_slots):
-        model.addConstr(
-            Z[slot] >= gp.quicksum(Y[batch, slot] for batch in range(max_batches)) / max_batches
-        )
-
-    # 22. Formula (24): binary domains
-    # Y, Z, x, U, and Q are declared as GRB.BINARY above.
-
-    # 23. Formula (25): nonnegative continuous domains
-    # P_bl, P_l, E_l, t_ls, t_le, V_blr, and G_l are declared with lb=0.0 above.
+    model.update()
     return model
 
 
-def solve_model(time_limit: float, print_solution: bool = False) -> None:
-    """Build, solve, and summarize the exact model."""
-    model = build_model(time_limit=time_limit)
-    print(f"Gurobi version: {gp.gurobi.version()}")
-    print("Model built. Starting optimization...")
-    model.optimize()
-
-    if model.SolCount > 0:
+def solve_model(
+    time_limit: float | None = None,
+    print_solution: bool = False,
+    *,
+    compact: bool = True,
+    allow_large_milp: bool = False,
+) -> None:
+    with build_model(time_limit, compact, allow_large_milp=allow_large_milp) as model:
+        model.optimize()
+        print(f"Status: {model.Status}  Runtime: {model.Runtime:.2f}s")
+        if model.SolCount == 0:
+            print("No feasible solution found.")
+            return
         print(f"Best objective value: {model.ObjVal:.6f}")
+        print(f"Best bound: {model.ObjBound:.6f}")
         if print_solution:
             for variable in model.getVars():
                 if abs(variable.X) > 1e-9:
                     print(f"{variable.VarName} = {variable.X}")
-    else:
-        print("No feasible solution was found within the configured time limit.")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Build the command line interface."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--time-limit", type=float, default=3600.0, help="Gurobi time limit in seconds")
-    parser.add_argument("--print-solution", action="store_true", help="print nonzero variable values")
-    parser.add_argument("--build-only", action="store_true", help="build the model without optimizing")
+    parser.add_argument("--model", choices=("MILP", "C-MILP"), default="C-MILP")
+    parser.add_argument("--time-limit", type=float, help="Gurobi time limit in seconds")
+    parser.add_argument("--print-solution", action="store_true", help="print nonzero variables")
+    parser.add_argument("--build-only", action="store_true", help="build without optimizing")
+    parser.add_argument("--allow-large-milp", action="store_true", help="allow high memory use")
     return parser
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
-    if args.time_limit < 0:
-        raise SystemExit("--time-limit must be non-negative.")
-
-    if args.build_only:
-        model = build_model(time_limit=args.time_limit)
-        print(f"Model built with {model.NumVars} variables and {model.NumConstrs} constraints.")
-        return
-
-    solve_model(
-        time_limit=args.time_limit,
-        print_solution=args.print_solution,
-    )
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    compact = args.model == "C-MILP"
+    try:
+        if args.build_only:
+            with build_model(args.time_limit, compact, allow_large_milp=args.allow_large_milp) as model:
+                print(f"{model.ModelName}: {model.NumVars} variables, {model.NumConstrs} constraints.")
+        else:
+            solve_model(args.time_limit, args.print_solution, compact=compact,
+                        allow_large_milp=args.allow_large_milp)
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":
